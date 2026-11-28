@@ -6,7 +6,7 @@ An EA running inside the MT4 tester gets no chart events (and is frozen while pa
 
 ## Use
 
-1. Put `TesterClickPause.mq4` into `MQL4\Experts\` and compile it.
+1. **No compiling needed:** put the ready-made `TesterClickPause.ex4` from this repository into `MQL4\Experts\` of your terminal (*File - Open Data Folder*) and restart the terminal or refresh the Navigator. Or, if you prefer to build it yourself, put `TesterClickPause.mq4` there and compile it in MetaEditor.
 2. Allow DLL imports (*Tools - Options - Expert Advisors*, and in the EA properties).
 3. Attach the EA to any normal chart (not to the tester).
 4. Start a test with **Visualization**. Click the tester chart: pause. Resume with the tester button (or use the double click mode).
