@@ -5,10 +5,11 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright © 2026, Rustamzhan Salidzhanov Aka foreXrust"
 #property link      "https://mt-remote.app/"
-#property version   "2.00"
+#property version   "2.03"
 #property strict
 #property description "Does not trade. Attach it to any ordinary (live) chart, not to the tester."
-#property description "A click on the chart of the visual strategy tester presses Pause / Resume."
+#property description "A click on the chart of the visual strategy tester pauses it (or a double click"
+#property description "pauses and resumes it, the mode is an input)."
 #property description "The tester gives no chart events to an EA that runs in it, so the clicks"
 #property description "are watched from outside (the mouse state through user32.dll)."
 #property description "Needs 'Allow DLL imports'."
@@ -27,6 +28,8 @@ int   ClientToScreen(int hWnd, POINT &p);
 int   IsWindowVisible(int hWnd);
 int   FindWindowExW(int hParent, int hAfter, int cls, int title);
 int   GetWindowTextW(int hWnd, ushort &buf[], int maxCount);
+int   GetDoubleClickTime();
+int   GetClassNameW(int hWnd, ushort &buf[], int maxCount);
 #import
 
 #define VK_LBUTTON       0x01
@@ -37,6 +40,12 @@ int   GetWindowTextW(int hWnd, ushort &buf[], int maxCount);
 #define WM_KEYUP         0x0101
 #define GA_ROOT          2
 
+enum ENUM_CLICK_MODE
+{
+   MODE_PAUSE_ONLY    = 0,   // A click pauses the tester only (resume with its button)
+   MODE_DOUBLE_TOGGLE = 1    // A double click pauses and resumes
+};
+
 enum ENUM_PAUSE_METHOD
 {
    METHOD_KEY       = 0,   // Keyboard event (the focused window gets the Pause key)
@@ -46,7 +55,9 @@ enum ENUM_PAUSE_METHOD
 
 input string            TitlePart   = "visual";     // The tester chart window title contains
 input ENUM_PAUSE_METHOD PauseMethod = METHOD_KEY;   // How to press Pause
-input int               ClickGapMs  = 300;          // Ignore clicks closer than, ms
+input ENUM_CLICK_MODE   ClickMode   = MODE_PAUSE_ONLY;  // Click mode
+input int               DoubleClickMs = 0;          // Time between the clicks, ms (0 - the system double click time)
+input int               ClickGapMs  = 300;          // After Pause ignore clicks, ms
 input int               MoveTol     = 6;            // A click is not a drag: moved less than, px
 input bool              Diag        = true;         // Show the state on the chart and in the log
 
@@ -55,6 +66,9 @@ uint     LastFind = 0, LastClick = 0;
 bool     WasDown = false, PressInside = false, Dumped = false;
 POINT    PressPt;
 int      CntPress = 0, CntClicks = 0;
+int      Chain = 0;                                 // clicks in the current row
+uint     ChainT = 0;                                // the time of the last click of the row
+POINT    ChainPt;                                   // where it was
 string   LastInfo = "";
 
 //+------------------------------------------------------------------+
@@ -110,6 +124,52 @@ int FindVisual(int parent, int depth, bool dump)
 }
 
 //+------------------------------------------------------------------+
+//| The Pause button of the tester: a Button with the text "| |"     |
+//| (the tester runs) or ">>" (paused)                               |
+//+------------------------------------------------------------------+
+int PauseBtn = 0;
+
+bool IsPauseText(string tx)
+{
+   return(tx == "| |" || tx == ">>");
+}
+
+string WndClass(int h)
+{
+   ushort cb[128];
+   ArrayInitialize(cb, 0);
+   GetClassNameW(h, cb, 128);
+   return(ShortArrayToString(cb));
+}
+
+int FindPauseButton(int parent, int depth)
+{
+   int ch = 0;
+   while(true)
+   {
+      ch = FindWindowExW(parent, ch, 0, 0);
+      if(ch == 0) break;
+      if(IsPauseText(WndText(ch)) && IsWindowVisible(ch) != 0 && WndClass(ch) == "Button") return(ch);
+      if(depth < 6)
+      {
+         int f = FindPauseButton(ch, depth + 1);
+         if(f != 0) return(f);
+      }
+   }
+   return(0);
+}
+
+//+------------------------------------------------------------------+
+//| 1 - the tester runs, 0 - paused, -1 - the button is not found    |
+//+------------------------------------------------------------------+
+int TesterRunning()
+{
+   if(PauseBtn == 0 || !IsPauseText(WndText(PauseBtn))) PauseBtn = FindPauseButton(Root, 1);
+   if(PauseBtn == 0) return(-1);
+   return(WndText(PauseBtn) == "| |" ? 1 : 0);
+}
+
+//+------------------------------------------------------------------+
 void Refresh(bool force)
 {
    uint now = GetTickCount();
@@ -137,8 +197,9 @@ bool Inside(const POINT &p)
 void Show()
 {
    if(!Diag) return;
-   Comment(StringFormat("TesterClickPause\ntester chart window: %s\nclicks on it: %d, Pause pressed: %d\n%s",
-           Vis != 0 ? "found (" + IntegerToString(Vis) + ")" : "not found - start a visual test", CntClicks, CntPress, LastInfo));
+   int run = TesterRunning();
+   Comment(StringFormat("TesterClickPause\ntester chart window: %s, tester: %s\nclicks on it: %d, Pause pressed: %d\n%s",
+           Vis != 0 ? "found" : "not found - start a visual test", run > 0 ? "running" : (run == 0 ? "paused" : "?"), CntClicks, CntPress, LastInfo));
 }
 
 //+------------------------------------------------------------------+
@@ -196,7 +257,9 @@ void OnTick()
 
 //+------------------------------------------------------------------+
 //| The mouse: a left button down and up on the tester chart window, |
-//| without a drag, is a click                                       |
+//| without a drag, is a click. MODE_PAUSE_ONLY: a click presses     |
+//| Pause if the tester runs. MODE_DOUBLE_TOGGLE: two clicks in a row|
+//| (not later than the double click time, at one place) press it    |
 //+------------------------------------------------------------------+
 void OnTimer()
 {
@@ -216,12 +279,24 @@ void OnTimer()
       if(PressInside && MathAbs(dx) < MoveTol && MathAbs(dy) < MoveTol && Inside(pt))
       {
          CntClicks++;
-         LastInfo = StringFormat("last click %d,%d", pt.x, pt.y);
          uint now = GetTickCount();
-         if(now - LastClick >= (uint)ClickGapMs)
+         uint gap = (uint)(DoubleClickMs > 0 ? DoubleClickMs : GetDoubleClickTime());
+         if(Chain > 0 && now - ChainT <= gap && MathAbs(pt.x - ChainPt.x) < MoveTol && MathAbs(pt.y - ChainPt.y) < MoveTol) Chain++;
+         else Chain = 1;                              // the row is broken (late or far): a new one
+         ChainT = now; ChainPt = pt;
+         int need = (ClickMode == MODE_DOUBLE_TOGGLE) ? 2 : 1;
+         LastInfo = StringFormat("last click %d,%d, in a row %d of %d", pt.x, pt.y, Chain, need);
+         if(Chain >= need)
          {
-            LastClick = now;
-            PressPause();
+            Chain = 0;
+            int run = TesterRunning();
+            if(ClickMode == MODE_PAUSE_ONLY && run != 1)
+               LastInfo += run == 0 ? ": paused already, nothing to do" : ": the tester Pause button is not found";
+            else if(now - LastClick >= (uint)ClickGapMs)
+            {
+               LastClick = now;
+               PressPause();
+            }
          }
          Show();
       }
